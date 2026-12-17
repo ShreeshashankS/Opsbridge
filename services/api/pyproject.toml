@@ -1,0 +1,63 @@
+[project]
+name = "opsbridge-api"
+version = "0.1.0"
+description = "OpsBridge support operations API"
+requires-python = ">=3.11"
+
+# Dependencies live in requirements.txt so the Docker build has a single source.
+dependencies = []
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["app", "scripts", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # isort
+    "B",   # flake8-bugbear
+    "UP",  # pyupgrade
+    "C4",  # comprehensions
+    "SIM", # simplification
+    "RUF", # ruff-specific
+]
+ignore = [
+    "B008", # FastAPI Depends() in defaults is the documented pattern
+    "RUF001", # ambiguous unicode in docstrings — em dashes are intentional
+    "RUF002",
+    "RUF003",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"alembic/versions/*" = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+warn_unused_configs = true
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+no_implicit_optional = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+ignore_missing_imports = true
+plugins = []
+exclude = ["alembic/versions/"]
+
+[[tool.mypy.overrides]]
+module = ["rq.*", "sklearn.*", "joblib.*", "alembic.*", "sqlmodel.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# `app` is a top-level package at the project root, not an installed one.
+pythonpath = ["."]
+addopts = "-q --strict-markers"
+filterwarnings = [
+    "error::DeprecationWarning:app.*",
+]
+markers = [
+    "slow: tests that train a model or touch the network",
+]

@@ -1,0 +1,61 @@
+# Environment
+.env
+.env.local
+*.env
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+coverage.xml
+
+# Node
+node_modules/
+dist/
+build/
+.vite/
+*.tsbuildinfo
+
+# ML data and artifacts
+ml/data/raw/*
+ml/data/processed/*
+!ml/data/.gitkeep
+!ml/data/raw/.gitkeep
+!ml/data/processed/.gitkeep
+ml/artifacts/*
+!ml/artifacts/.gitkeep
+
+# Local state
+.storage/
+*.log
+logs/
+
+# Playwright
+test-results/
+playwright-report/
+blob-report/
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+override.tf
+override.tf.json
+*t_override.tf
+terraform.tfvars
+!terraform.tfvars.example
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

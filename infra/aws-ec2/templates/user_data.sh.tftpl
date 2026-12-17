@@ -1,0 +1,148 @@
+#!/bin/bash
+# EC2 bootstrap: Docker, the persistent data disk, configuration from SSM, and
+# the production Compose stack.
+#
+# Runs once as root on first boot. It is written to be re-runnable: re-running it
+# (or rebooting) must not reformat the data disk or destroy the database.
+set -euxo pipefail
+
+REGION="${region}"
+STACK_DIR="${stack_dir}"
+DATA_DEVICE="${data_device}"
+SSM_PREFIX="${ssm_prefix}"
+ECR_REGISTRY="${ecr_registry}"
+IMAGE_TAG="${image_tag}"
+DOMAIN="${domain}"
+ACME_EMAIL="${acme_email}"
+S3_BUCKET="${s3_bucket}"
+
+# --- 1. Docker ---------------------------------------------------------------
+dnf install -y docker git
+systemctl enable --now docker
+usermod -aG docker ec2-user || true
+
+mkdir -p /usr/libexec/docker/cli-plugins
+curl -fsSL \
+  "https://github.com/docker/compose/releases/download/v2.29.7/docker-compose-linux-x86_64" \
+  -o /usr/libexec/docker/cli-plugins/docker-compose
+chmod +x /usr/libexec/docker/cli-plugins/docker-compose
+docker compose version
+
+# --- 2. Persistent data disk ------------------------------------------------
+# The volume is attached as a raw device. Format only if there is no filesystem
+# already, so a reboot (or a re-run of this script) never wipes the database.
+if ! blkid "$DATA_DEVICE" >/dev/null 2>&1; then
+  mkfs.ext4 "$DATA_DEVICE"
+fi
+
+mkdir -p /data
+if ! grep -q "$DATA_DEVICE" /etc/fstab; then
+  # nofail: a missing disk must not block the boot.
+  echo "$DATA_DEVICE /data ext4 defaults,nofail 0 2" >> /etc/fstab
+fi
+mount -a
+mkdir -p /data/postgres
+chown 999:999 /data/postgres   # postgres uid/gid inside the official image
+
+# --- 3. Application directory ----------------------------------------------
+mkdir -p "$STACK_DIR" /opt/opsbridge/ml
+cd "$STACK_DIR"
+
+cat > compose.prod.yaml <<'COMPOSE_EOF'
+${compose_yaml}
+COMPOSE_EOF
+
+cat > Caddyfile <<'CADDY_EOF'
+${caddyfile}
+CADDY_EOF
+
+cat > .env.production <<ENV_EOF
+ENVIRONMENT=production
+LOG_LEVEL=INFO
+
+POSTGRES_USER=${db_user}
+POSTGRES_DB=${db_name}
+POSTGRES_PASSWORD=$(aws ssm get-parameter --region "$REGION" --name "$SSM_PREFIX/db-password" --with-decryption --query Parameter.Value --output text)
+DATABASE_URL=postgresql+psycopg://${db_user}:$(aws ssm get-parameter --region "$REGION" --name "$SSM_PREFIX/db-password" --with-decryption --query Parameter.Value --output text)@db:5432/${db_name}
+REDIS_URL=redis://redis:6379/0
+SECRET_KEY=$(aws ssm get-parameter --region "$REGION" --name "$SSM_PREFIX/secret-key" --with-decryption --query Parameter.Value --output text)
+WEBHOOK_HMAC_SECRET=$(aws ssm get-parameter --region "$REGION" --name "$SSM_PREFIX/webhook-secret" --with-decryption --query Parameter.Value --output text)
+CLASSIFY_INLINE=false
+CONFIDENCE_THRESHOLD=0.55
+MODEL_ARTIFACT_PATH=/ml/artifacts/model.joblib
+MODEL_METADATA_PATH=/ml/artifacts/model.json
+CORS_ORIGINS=https://${domain}
+STORAGE_BACKEND=s3
+S3_BUCKET=${s3_bucket}
+AWS_REGION=${region}
+
+DOMAIN=${domain}
+ACME_EMAIL=${acme_email}
+API_IMAGE=${ecr_registry}/${api_repository}:${image_tag}
+WORKER_IMAGE=${ecr_registry}/${worker_repository}:${image_tag}
+WEB_IMAGE=${ecr_registry}/${web_repository}:${image_tag}
+ENV_EOF
+
+# The .env holds real secrets.
+chmod 600 .env.production
+
+# --- 4. Model artifact ------------------------------------------------------
+# Not in the image and not in git. Pull it from S3 if a prefix has been
+# published; otherwise the worker logs a clear error and leaves tickets in 'new'.
+if aws s3 ls "s3://$S3_BUCKET/model/" >/dev/null 2>&1; then
+  aws s3 sync "s3://$S3_BUCKET/model/" /opt/opsbridge/ml/artifacts/
+fi
+
+# --- 5. Operational scripts -------------------------------------------------
+cat > /opt/opsbridge/deploy.sh <<'DEPLOY_EOF'
+${deploy_script}
+DEPLOY_EOF
+chmod +x /opt/opsbridge/deploy.sh
+
+# --- 6. Pull and start ------------------------------------------------------
+aws ecr get-login-password --region "$REGION" \
+  | docker login --username AWS --password-stdin "$ECR_REGISTRY"
+
+docker compose -f compose.prod.yaml --env-file .env.production pull
+docker compose -f compose.prod.yaml --env-file .env.production up -d
+
+# --- 7. Log shipping --------------------------------------------------------
+# Docker's json-file driver is what the containers write to; the CloudWatch
+# agent tails it so application logs land in CloudWatch without changing the
+# application at all.
+dnf install -y amazon-cloudwatch-agent
+
+mkdir -p /opt/aws/amazon-cloudwatch-agent/etc
+cat > /opt/aws/amazon-cloudwatch-agent/etc/config.json <<'CW_EOF'
+{
+  "agent": { "metrics_collection_interval": 60, "run_as_user": "root" },
+  "logs": {
+    "logs_collected": {
+      "files": {
+        "collect_list": [
+          {
+            "file_path": "/var/lib/docker/containers/*/*-json.log",
+            "log_group_name": "${log_group}",
+            "log_stream_name": "{instance_id}/{instance_id}",
+            "timestamp_format": "%Y-%m-%dT%H:%M:%S.%f"
+          }
+        ]
+      }
+    }
+  }
+}
+CW_EOF
+
+/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl \
+  -a fetch-config -m ec2 -s \
+  -c file:/opt/aws/amazon-cloudwatch-agent/etc/config.json
+
+# --- 8. Housekeeping --------------------------------------------------------
+# Reclaim ~1GB of unused images weekly; the EBS root volume is small.
+cat > /etc/cron.weekly/docker-prune <<'CRON_EOF'
+#!/bin/bash
+docker image prune -af --filter "until=168h"
+CRON_EOF
+chmod +x /etc/cron.weekly/docker-prune
+
+echo "bootstrap complete"

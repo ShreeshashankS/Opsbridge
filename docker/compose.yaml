@@ -1,0 +1,183 @@
+# OpsBridge — local development stack.
+#
+# Run from the repository root:
+#   make up
+# or directly:
+#   docker compose -f docker/compose.yaml --env-file .env up -d --build
+#
+# Paths below are relative to this file, hence the `../` prefixes.
+
+name: opsbridge
+
+x-backend-env: &backend-env
+  ENVIRONMENT: ${ENVIRONMENT:-development}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://opsbridge:opsbridge_local_dev_password@db:5432/opsbridge}
+  TEST_DATABASE_URL: ${TEST_DATABASE_URL:-postgresql+psycopg://opsbridge:opsbridge_local_dev_password@db:5432/opsbridge_test}
+  REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+  RQ_QUEUE_NAME: ${RQ_QUEUE_NAME:-opsbridge}
+  SLA_SWEEP_INTERVAL_SECONDS: ${SLA_SWEEP_INTERVAL_SECONDS:-300}
+  SECRET_KEY: ${SECRET_KEY:-change-me-in-production-this-is-not-a-real-secret}
+  ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-30}
+  REFRESH_TOKEN_EXPIRE_DAYS: ${REFRESH_TOKEN_EXPIRE_DAYS:-7}
+  WEBHOOK_HMAC_SECRET: ${WEBHOOK_HMAC_SECRET:-change-me-webhook-hmac-secret}
+  WEBHOOK_MAX_SKEW_SECONDS: ${WEBHOOK_MAX_SKEW_SECONDS:-300}
+  MODEL_ARTIFACT_PATH: ${MODEL_ARTIFACT_PATH:-/ml/artifacts/model.joblib}
+  MODEL_METADATA_PATH: ${MODEL_METADATA_PATH:-/ml/artifacts/model.json}
+  CONFIDENCE_THRESHOLD: ${CONFIDENCE_THRESHOLD:-0.55}
+  CLASSIFY_INLINE: ${CLASSIFY_INLINE:-false}
+  CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://localhost:8080}
+  STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+  STORAGE_LOCAL_PATH: ${STORAGE_LOCAL_PATH:-/app/.storage}
+  S3_BUCKET: ${S3_BUCKET:-opsbridge-attachments}
+  AWS_REGION: ${AWS_REGION:-us-east-1}
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-opsbridge}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-opsbridge_local_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-opsbridge}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      # Creates the test database on first initialisation of the volume.
+      - ./initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-opsbridge} -d ${POSTGRES_DB:-opsbridge}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build:
+      context: ..
+      dockerfile: services/api/Dockerfile
+    image: opsbridge-api:local
+    environment:
+      <<: *backend-env
+    ports:
+      - "8000:8000"
+    volumes:
+      - ../ml:/ml
+      - ../services/api/app:/app/app
+      - ../services/api/alembic:/app/alembic
+      - ../services/api/tests:/app/tests
+      - ../services/api/scripts:/app/scripts
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command:
+      - uvicorn
+      - app.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --reload
+      # Only the application tree: watching /app as a whole makes every edit to
+      # a test file restart the server, which is noise while working on tests.
+      - --reload-dir
+      - /app/app
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  worker:
+    build:
+      context: ..
+      dockerfile: services/worker/Dockerfile
+    image: opsbridge-worker:local
+    environment:
+      <<: *backend-env
+    volumes:
+      - ../ml:/ml
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        # The worker relies on the schema existing, which the API's entrypoint applies.
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, redis; redis.Redis.from_url(os.environ['REDIS_URL']).ping()"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  mock-crm:
+    build:
+      context: ..
+      dockerfile: services/mock-crm/Dockerfile
+    image: opsbridge-mock-crm:local
+    environment:
+      CRM_API_BASE_URL: ${CRM_API_BASE_URL:-http://api:8000}
+      CRM_DUPLICATE_RATE: ${CRM_DUPLICATE_RATE:-0.15}
+      CRM_FAILURE_RATE: ${CRM_FAILURE_RATE:-0.10}
+      CRM_REQUEST_TIMEOUT_MS: ${CRM_REQUEST_TIMEOUT_MS:-5000}
+      WEBHOOK_HMAC_SECRET: ${WEBHOOK_HMAC_SECRET:-change-me-webhook-hmac-secret}
+      CRM_PORT: ${CRM_PORT:-3001}
+    ports:
+      - "${CRM_PORT:-3001}:3001"
+    depends_on:
+      api:
+        condition: service_started
+
+  web:
+    build:
+      context: ..
+      dockerfile: apps/web/Dockerfile
+    image: opsbridge-web:local
+    environment:
+      VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
+    ports:
+      - "5173:5173"
+    volumes:
+      - ../apps/web/src:/app/src
+      - ../apps/web/index.html:/app/index.html
+    depends_on:
+      api:
+        condition: service_started
+
+  # One-shot training container. Not started by `make up`.
+  #   make train
+  ml-train:
+    build:
+      context: ..
+      dockerfile: ml/Dockerfile
+    image: opsbridge-ml-train:local
+    profiles: ["tools"]
+    volumes:
+      - ../ml:/ml
+      # The shared text-cleaning module. Mounted separately because the ./ml
+      # volume above would otherwise hide the copy baked into the image.
+      - ../services/worker/classifier:/ml/classifier:ro
+    working_dir: /ml
+    command: ["python", "training/train.py"]
+
+volumes:
+  db-data:
+  redis-data:

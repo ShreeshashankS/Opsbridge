@@ -1,0 +1,30 @@
+## Caddy: TLS termination in front of the static web image.
+##
+## With a real domain pointed at the instance's Elastic IP, Caddy obtains and
+## renews a Let's Encrypt certificate automatically on first request. With
+## DOMAIN=localhost (or unset) it issues a local CA certificate instead, so the
+## stack still serves HTTPS for a smoke test.
+
+{
+	email {$ACME_EMAIL}
+}
+
+{$DOMAIN:localhost} {
+	encode zstd gzip
+
+	# The API sets X-Request-ID; keep the client-facing one too.
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		-Server
+	}
+
+	reverse_proxy web:80 {
+		header_up X-Real-IP {remote_host}
+	}
+
+	log {
+		output stderr
+		format json
+	}
+}

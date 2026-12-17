@@ -1,0 +1,47 @@
+#!/bin/bash
+# Deploy a specific image tag. Invoked over SSM by the deploy workflow:
+#
+#   /opt/opsbridge/deploy.sh <git-sha>
+#
+# Idempotent: re-running with the tag already deployed changes nothing.
+set -euo pipefail
+
+TAG="$${1:?usage: deploy.sh <image-tag>}"
+STACK_DIR="${stack_dir}"
+REGION="${region}"
+ECR_REGISTRY="${ecr_registry}"
+
+cd "$STACK_DIR"
+
+echo "deploying tag $TAG"
+
+# Point every service at the new tag. Anchored on the repository path so the
+# DATABASE_URL line, which also contains colons, is never touched.
+sed -i -E "s#^API_IMAGE=.*/api:.*#API_IMAGE=$ECR_REGISTRY/opsbridge/api:$TAG#" .env.production
+sed -i -E "s#^WORKER_IMAGE=.*/worker:.*#WORKER_IMAGE=$ECR_REGISTRY/opsbridge/worker:$TAG#" .env.production
+sed -i -E "s#^WEB_IMAGE=.*/web:.*#WEB_IMAGE=$ECR_REGISTRY/opsbridge/web:$TAG#" .env.production
+
+aws ecr get-login-password --region "$REGION" \
+  | docker login --username AWS --password-stdin "$ECR_REGISTRY"
+
+docker compose -f compose.prod.yaml --env-file .env.production pull
+
+# `up -d` recreates only the containers whose image changed.
+docker compose -f compose.prod.yaml --env-file .env.production up -d --remove-orphans
+
+# Wait for the API to report healthy before declaring success. Checked inside
+# the container rather than through the proxy: a redirect from Caddy to HTTPS
+# would make a proxy check pass without the API being ready at all.
+for attempt in $(seq 1 40); do
+  if docker compose -f compose.prod.yaml --env-file .env.production exec -T api \
+       curl -fsS http://localhost:8000/health >/dev/null 2>&1; then
+    echo "health check passed"
+    docker image prune -af --filter "until=168h" >/dev/null
+    exit 0
+  fi
+  sleep 3
+done
+
+echo "health check did not pass; recent api logs:" >&2
+docker compose -f compose.prod.yaml --env-file .env.production logs --tail=80 api >&2
+exit 1

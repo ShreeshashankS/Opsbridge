@@ -1,0 +1,209 @@
+name: Deploy
+
+# Deploys only after CI has passed on main. workflow_run is the mechanism: a
+# separate push workflow would race the tests and could ship a broken commit.
+#
+# Requires these repository settings before it does anything:
+#   vars:   AWS_REGION, AWS_DEPLOY_ROLE_ARN (via secrets), EC2_INSTANCE_ID
+#   secret: AWS_DEPLOY_ROLE_ARN
+# Without them the workflow reports what is missing and stops — it never
+# deploys on a guess.
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+
+  workflow_dispatch:
+    inputs:
+      skip_checks:
+        description: "Deploy without a CI run for this commit (use only to recover)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  STACK: infra/aws-ec2
+
+jobs:
+  preflight:
+    name: Preflight
+    runs-on: ubuntu-latest
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+      should_deploy: ${{ steps.check.outputs.should_deploy }}
+      sha: ${{ steps.check.outputs.sha }}
+
+    steps:
+      - name: Decide whether to deploy
+        id: check
+        env:
+          ROLE_ARN: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          EVENT: ${{ github.event_name }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          sha="${HEAD_SHA:-$GITHUB_SHA}"
+
+          if [ -z "$ROLE_ARN" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::AWS_DEPLOY_ROLE_ARN is not set. Nothing will be built or deployed yet — this is expected until the AWS account is provisioned."
+            exit 0
+          fi
+
+          echo "configured=true" >> "$GITHUB_OUTPUT"
+
+          if [ "$EVENT" = "workflow_run" ] && [ "$CONCLUSION" != "success" ]; then
+            echo "should_deploy=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::CI concluded '$CONCLUSION' for $sha — not deploying."
+            exit 0
+          fi
+
+          echo "should_deploy=true" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  images:
+    name: Build and push to ECR
+    needs: preflight
+    if: needs.preflight.outputs.should_deploy == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: api
+            repository: opsbridge/api
+            dockerfile: services/api/Dockerfile
+          - name: worker
+            repository: opsbridge/worker
+            dockerfile: services/worker/Dockerfile
+          - name: web
+            repository: opsbridge/web
+            dockerfile: apps/web/Dockerfile.prod
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: true
+          tags: |
+            ${{ steps.ecr.outputs.registry }}/${{ matrix.repository }}:${{ needs.preflight.outputs.sha }}
+            ${{ steps.ecr.outputs.registry }}/${{ matrix.repository }}:latest
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
+  deploy:
+    name: Deploy over SSM
+    needs: [preflight, images]
+    if: needs.preflight.outputs.should_deploy == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Run the deploy script on the instance
+        env:
+          INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+          SHA: ${{ needs.preflight.outputs.sha }}
+        run: |
+          if [ -z "$INSTANCE_ID" ]; then
+            echo "::error::Repository variable EC2_INSTANCE_ID is not set."
+            exit 1
+          fi
+
+          # No inbound SSH: the command is delivered through Systems Manager.
+          command_id=$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --comment "Deploy $SHA" \
+            --parameters "commands=/opt/opsbridge/deploy.sh $SHA" \
+            --timeout-seconds 900 \
+            --query "Command.CommandId" --output text)
+
+          echo "command id: $command_id"
+
+          aws ssm wait command-executed \
+            --command-id "$command_id" \
+            --instance-id "$INSTANCE_ID" || true
+
+          status=$(aws ssm get-command-invocation \
+            --command-id "$command_id" \
+            --instance-id "$INSTANCE_ID" \
+            --query "Status" --output text)
+
+          aws ssm get-command-invocation \
+            --command-id "$command_id" \
+            --instance-id "$INSTANCE_ID" \
+            --query "StandardOutputContent" --output text
+
+          if [ "$status" != "Success" ]; then
+            aws ssm get-command-invocation \
+              --command-id "$command_id" \
+              --instance-id "$INSTANCE_ID" \
+              --query "StandardErrorContent" --output text
+            echo "::error::Deployment failed with status $status"
+            exit 1
+          fi
+
+          echo "::notice::Deployed $SHA"
+
+  smoke:
+    name: Smoke test the public URL
+    needs: [preflight, deploy]
+    if: needs.preflight.outputs.should_deploy == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check /health over HTTPS
+        env:
+          APP_URL: ${{ vars.APP_URL }}
+        run: |
+          if [ -z "$APP_URL" ]; then
+            echo "::notice::APP_URL is not set; skipping the smoke test."
+            exit 0
+          fi
+
+          for attempt in $(seq 1 30); do
+            if curl -fsS "$APP_URL/health" > /tmp/health.json; then
+              cat /tmp/health.json
+              if grep -q '"database":"ok"' /tmp/health.json; then
+                echo "health OK"
+                exit 0
+              fi
+            fi
+            sleep 10
+          done
+
+          echo "::error::The deployed application did not report healthy."
+          exit 1

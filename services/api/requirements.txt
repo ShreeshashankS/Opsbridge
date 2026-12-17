@@ -1,0 +1,40 @@
+# Runtime dependencies for the OpsBridge API and worker.
+# Ranges are used rather than exact pins so security patches flow in;
+# the lockfile-style pinning happens in CI via `pip freeze`.
+
+# --- Web framework ---
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.32,<1.0
+python-multipart>=0.0.12,<1.0
+
+# --- Data layer ---
+sqlmodel>=0.0.22,<0.1
+alembic>=1.14,<2.0
+psycopg[binary]>=3.2,<4.0
+
+# --- Settings and validation ---
+pydantic>=2.9,<3.0
+pydantic-settings>=2.6,<3.0
+email-validator>=2.2,<3.0
+
+# --- Auth ---
+pyjwt>=2.10,<3.0
+pwdlib[argon2]>=0.2,<1.0
+
+# --- Queue ---
+redis>=5.2,<6.0
+rq>=2.1,<3.0
+
+# --- Classification (also used by the API's CLASSIFY_INLINE dev path) ---
+scikit-learn>=1.10,<2.0
+joblib>=1.4,<2.0
+numpy>=1.26,<3.0
+
+# --- HTTP ---
+httpx>=0.28,<1.0
+
+# --- Object storage (only imported when STORAGE_BACKEND=s3) ---
+boto3>=1.35,<2.0
+
+# --- Observability ---
+python-json-logger>=3.2,<4.0

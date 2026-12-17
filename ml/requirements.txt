@@ -1,0 +1,10 @@
+# Dependencies for data preparation, training and evaluation.
+# Kept separate from the API requirements because the API only needs
+# scikit-learn for inference, not the dataset toolchain.
+datasets>=2.20,<4.0
+huggingface-hub>=0.26,<1.0
+scikit-learn>=1.10,<2.0
+joblib>=1.4,<2.0
+numpy>=1.26,<3.0
+pandas>=2.2,<3.0
+pytest>=8.3,<9.0

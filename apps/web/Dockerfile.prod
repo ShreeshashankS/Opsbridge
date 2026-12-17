@@ -1,0 +1,41 @@
+# Production web image: build the SPA, serve it from nginx.
+# Build context is the repository root:
+#   docker build -f apps/web/Dockerfile.prod .
+
+FROM node:20-alpine AS build
+
+WORKDIR /app
+
+COPY apps/web/package.json ./
+RUN npm install --no-audit --no-fund
+
+COPY apps/web/tsconfig.json ./
+COPY apps/web/vite.config.ts ./
+COPY apps/web/tailwind.config.js ./
+COPY apps/web/postcss.config.js ./
+COPY apps/web/index.html ./
+COPY apps/web/src ./src
+
+# Empty base URL => the app calls /api/... on its own origin, which nginx
+# proxies to the API. Baked at build time, which is why this is an ARG.
+ARG VITE_API_BASE_URL=""
+ENV VITE_API_BASE_URL=$VITE_API_BASE_URL
+
+RUN npm run build
+
+FROM nginx:1.27-alpine AS runtime
+
+COPY apps/web/nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=build /app/dist /usr/share/nginx/html
+
+RUN addgroup -S web && adduser -S -G web web \
+    && chown -R web:web /usr/share/nginx/html /var/cache/nginx /var/run
+
+USER web
+
+EXPOSE 80
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD wget -qO- http://localhost/ >/dev/null || exit 1
+
+CMD ["nginx", "-g", "daemon off;"]

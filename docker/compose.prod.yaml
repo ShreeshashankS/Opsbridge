@@ -1,0 +1,138 @@
+# Production stack for the EC2 deployment.
+#
+#   docker compose -f docker/compose.prod.yaml --env-file .env.production up -d
+#
+# Differences from the development stack, deliberately:
+#   - images are pulled from ECR, not built on the host
+#   - no source bind-mounts and no --reload
+#   - Postgres data lives on a named volume backed by a dedicated EBS disk, so
+#     it survives `docker compose down`, container restarts and instance reboot
+#   - TLS terminates at Caddy in front of the static web image
+#   - ports other than 80/443 are bound to loopback only
+
+name: opsbridge-prod
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 20
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  api:
+    image: ${API_IMAGE}
+    restart: unless-stopped
+    # Written next to this file by the instance bootstrap, so the path is
+    # relative to the compose file in both the repo and on the host.
+    env_file: ./.env.production
+    volumes:
+      # The model artifact is not in the image and not in git. The instance
+      # bootstrap puts it here, either synced from S3 or copied by hand —
+      # see docs/deployment.md.
+      - /opt/opsbridge/ml:/ml:ro
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    expose:
+      - "8000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }
+
+  worker:
+    image: ${WORKER_IMAGE}
+    restart: unless-stopped
+    env_file: ./.env.production
+    volumes:
+      - /opt/opsbridge/ml:/ml:ro
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_started
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }
+
+  web:
+    image: ${WEB_IMAGE}
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_started
+    expose:
+      - "80"
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN}
+      ACME_EMAIL: ${ACME_EMAIL}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      web:
+        condition: service_started
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+volumes:
+  db-data:
+    # Bound to the EBS disk mounted by the instance bootstrap, so the database
+    # outlives the container and the instance.
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /data/postgres
+  redis-data:
+  caddy-data:
+  caddy-config:
