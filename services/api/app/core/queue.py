@@ -33,6 +33,16 @@ def get_queue() -> Queue:
     return Queue(settings.rq_queue_name, connection=get_redis())
 
 
+def classification_job_id(ticket_id: uuid.UUID) -> str:
+    """Deterministic RQ job id for a ticket.
+
+    RQ accepts letters, digits, underscores and dashes only — a colon raises
+    ValueError at enqueue time, which is exactly how the first create-ticket
+    attempt failed. Kept as a named function so a test can pin the format.
+    """
+    return f"classify-{ticket_id}"
+
+
 def enqueue_classification(ticket_id: uuid.UUID) -> bool:
     """Queue a classification job.
 
@@ -44,13 +54,18 @@ def enqueue_classification(ticket_id: uuid.UUID) -> bool:
         get_queue().enqueue(
             CLASSIFY_JOB,
             str(ticket_id),
-            job_id=f"classify:{ticket_id}",
+            # RQ job ids allow letters, digits, underscores and dashes only —
+            # a colon here raises ValueError and would fail the create request.
+            job_id=classification_job_id(ticket_id),
             job_timeout="2m",
             result_ttl=3600,
             failure_ttl=86400,
         )
         return True
-    except RedisError as exc:
+    except (RedisError, ValueError) as exc:
+        # Enqueueing is best-effort by contract: the ticket is already stored,
+        # and failing the request because the queue is unreachable (or the job
+        # id is rejected) would lose work the user believes failed.
         logger.error(
             "Could not enqueue classification for ticket %s: %s", ticket_id, exc
         )
