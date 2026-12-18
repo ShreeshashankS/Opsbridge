@@ -38,6 +38,35 @@ that recommendation. Deadlines are tracked. Everything that changes is recorded.
                               └────────────────────┘
 ```
 
+## Problem statement and business use case
+
+**Problem.** A fintech support team receives every customer message as free
+text — from the app, email and a CRM — and has to decide, by hand, what the
+customer wants, how urgent it is, which team owns it and whether the SLA clock
+is about to run out. Triage is slow, inconsistent between agents, and invisible
+to supervisors: nobody can say how many tickets are at risk, where the recurring
+problems are, or whether the AI that was bolted on is actually helping.
+
+**Business use case.** OpsBridge is the support-operations layer for that team:
+
+- **Faster, consistent triage** — a classifier maps each message to one of 77
+  banking intents and the priority/team rules turn that into a routing
+  recommendation, so an agent starts from a suggestion instead of a blank page.
+- **Trustworthy automation** — low-confidence predictions are flagged and never
+  applied automatically; predictions are immutable and every human correction is
+  recorded next to the original, producing audit-ready data for future retraining.
+- **Operational visibility** — SLA risk is computed from the clock on every read,
+  and the supervisor dashboard reports ticket volume, SLA compliance, average
+  resolution time, top intents and the **AI override rate** — the real cost of
+  the model's mistakes.
+- **Realistic integration boundary** — a separate CRM simulator exercises signed,
+  idempotent webhooks with duplicate delivery and transient failures, the way a
+  production integration behaves.
+
+**Who uses it:** support agents (work the queue, review and correct predictions),
+supervisors (assign work, monitor SLAs and analytics) and admins (manage users
+and integrations).
+
 ## The rule the design turns on
 
 **The model recommends; a human decides.**
@@ -74,6 +103,21 @@ own. Concretely, in code rather than in a slide:
 | Audit trail | `ticket_events`, written in the same transaction as every change |
 | External integration | `services/mock-crm/`, `webhooks.py`, `webhook_service.py` |
 | Role-based access | `services/api/app/core/permissions.py` |
+
+## Technology stack
+
+| Layer | Technology | Used for |
+|---|---|---|
+| Frontend | React 18, TypeScript, Vite, TanStack Query, React Router, Tailwind CSS, Recharts | Agent queue, ticket workspace, prediction review, supervisor analytics |
+| API | Python 3.12, FastAPI, Pydantic v2, SQLModel, Alembic, Uvicorn | Auth, RBAC, ticket workflow, analytics, webhooks, attachments |
+| ML service | scikit-learn (TF-IDF + Logistic Regression), joblib, NumPy | Intent classification, priority/team recommendation, evaluation |
+| Worker & queue | RQ, Redis 7 | Asynchronous classification, SLA breach sweep |
+| Data | PostgreSQL 16 (psycopg 3) | System of record: tickets, immutable predictions, audit trail |
+| Integration simulator | Node.js 20, Express, TypeScript, Vitest | Mock CRM with HMAC-SHA256 signing, retries and fault injection |
+| Auth & security | JWT (PyJWT), Argon2id (pwdlib), HMAC-SHA256 webhooks | Role-based access, token auth, signed webhook ingestion |
+| Object storage | Local filesystem (dev), Amazon S3 (production) | Private ticket attachments and the model artifact |
+| Infrastructure | Terraform, AWS EC2/ECR/EBS/SSM/CloudWatch/S3; ECS Fargate + RDS + ElastiCache + ALB (extension), Docker Compose, Caddy | Deployment, TLS, secrets, logging and alerting |
+| Testing & CI | pytest, Playwright, Vitest, k6, Ruff, mypy, tsc, GitHub Actions | Unit, integration, E2E, load tests and pipelines |
 
 ## Quickstart
 
@@ -222,6 +266,26 @@ tests/load/               k6
 docs/                     architecture, schema, API, deployment, runbooks
 ```
 
+## Screenshots and demo
+
+Screenshots live in `docs/screenshots/` and the recorded walkthrough is linked
+here once published. The end-to-end 2–4 minute demo journey — login, a ticket
+arriving through the CRM simulator, AI intent and priority recommendation,
+assignment, status update, analytics and AWS CloudWatch logs — is scripted
+step by step in [`docs/demo-guide.md`](docs/demo-guide.md), including the exact
+commands and what to show on screen.
+
+| Screenshot | What it shows |
+|---|---|
+| `docs/screenshots/login.png` | Sign-in screen |
+| `docs/screenshots/crm-simulator.png` | New ticket arriving via `/simulate/submit` |
+| `docs/screenshots/ai-recommendation.png` | Predicted intent, confidence and runner-up |
+| `docs/screenshots/priority-routing.png` | Recommended priority, team and assignment controls |
+| `docs/screenshots/analytics.png` | Supervisor dashboard: SLA, volume, override rate |
+| `docs/screenshots/cloudwatch-logs.png` | Structured application logs in AWS CloudWatch |
+
+**Demo video:** _link to the 2–4 minute walkthrough (add after recording)_
+
 ## Testing
 
 ```bash
@@ -229,6 +293,18 @@ make test     # pytest (API) + pytest (ML)
 make lint     # ruff, mypy, tsc for web and mock-crm
 make e2e      # Playwright, against a running stack
 ```
+
+Additional suites:
+
+| Suite | Command | Needs |
+|---|---|---|
+| API (pytest, real PostgreSQL + Alembic migrations) | `make test-api` | Stack running (`make up`) |
+| ML pipeline (splits, training, evaluation) | `make test-ml` | Docker; `make train` for the artifact |
+| Mock CRM (Vitest: signing, retries, idempotency) | `cd services/mock-crm && npm test` | Node 20 |
+| Web type check and build | `cd apps/web && npm run lint && npm run build` | Node 20 |
+| End-to-end (Playwright) | `make e2e` | Stack running, `make seed`, model trained; `cd tests/e2e && npm install && npx playwright install chromium` first |
+| Load (k6) | `k6 run tests/load/webhook_load.js -e BASE_URL=http://localhost:8000 -e EMAIL=supervisor@opsbridge.dev -e PASSWORD=SupervisorLocal123! -e WEBHOOK_SECRET=change-me-webhook-hmac-secret` | Stack running, k6 installed |
+| Infrastructure validation | `terraform -chdir=infra/aws-ec2 init -backend=false && terraform -chdir=infra/aws-ec2 validate` | Terraform 1.9+ |
 
 The API suite runs against real PostgreSQL, and creates its schema by running
 the actual Alembic migration — so a migration that disagrees with the models
@@ -279,6 +355,29 @@ belongs in production.
   patching by hand.
 - `agent2..4@opsbridge.dev` all share one seeded password; that is a demo
   convenience, not a user-management policy.
+- No real CRM adaptor, no email/password reset flow, no file-virus scanning on
+  attachments, and no online retraining loop.
+
+## Future improvements
+
+- **Close the feedback loop:** offline, human-triggered retraining on the
+  reviewed `(predicted, corrected)` pairs with a shadow evaluation before
+  promotion; add a model registry and artifact versioning.
+- **Stronger model options:** compare sentence embeddings or a fine-tuned
+  transformer against the TF-IDF baseline, with calibration and per-intent
+  thresholds; keep the baseline as the benchmark.
+- **Workload-aware routing:** assign low-confidence tickets to reviewers
+  automatically, balance open tickets per agent and add team queues.
+- **Production hardening:** WAF and rate limiting on login/`/predict`, invite
+  codes or captcha on registration, scheduled RDS/EBS backups, ECS blue/green
+  deploys and moving migrations to a one-off task.
+- **Observability:** CloudWatch alarms for queue depth, worker failures, SLA
+  compliance and override-rate drift; traces across API → queue → worker using
+  the request id already propagated through logs.
+- **Integration breadth:** real CRM connectors (Zendesk, Intercom, Salesforce)
+  with OAuth and field mapping, plus outbound notifications.
+- **Testing depth:** frontend component tests, model regression tests against a
+  pinned evaluation set and load-test thresholds enforced in CI.
 
 ## Attribution
 
